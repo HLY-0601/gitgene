@@ -3,8 +3,8 @@
 use crate::git::Commit;
 use crate::theme::{self, Theme};
 use std::collections::{HashMap, HashSet};
-use std::fmt::Write as _;
 use std::f64::consts::PI;
+use std::fmt::Write as _;
 
 pub struct Options {
     pub width: f64,
@@ -44,11 +44,11 @@ fn interp(vals: &[f64], u: f64) -> f64 {
     a + (b - a) * f
 }
 
-fn smooth(v: &mut Vec<f64>) {
+fn smooth(v: &mut [f64]) {
     if v.len() < 3 {
         return;
     }
-    let src = v.clone();
+    let src = v.to_vec();
     for i in 0..v.len() {
         let a = src[i.saturating_sub(1)];
         let b = src[i];
@@ -71,15 +71,26 @@ pub fn render(commits: &[Commit], title: &str, opts: &Options) -> String {
         })
         .collect();
 
+    // Rung colour = the file that received the most attention in the slice,
+    // summed over the whole bucket (not just the single biggest edit).
+    let mut bucket_files: Vec<HashMap<&str, u64>> = vec![HashMap::new(); n];
     for (i, c) in commits.iter().enumerate() {
         let bi = i * n / n_commits;
-        let b = &mut buckets[bi];
-        b.changes += c.churn();
+        buckets[bi].changes += c.churn();
         for f in &c.files {
-            let w = f.added + f.deleted;
-            if w > b.best {
-                b.best = w;
-                b.color = theme::color_for(&f.path);
+            *bucket_files[bi].entry(f.path.as_str()).or_insert(0) += f.added + f.deleted;
+        }
+    }
+    for (bi, files) in bucket_files.iter().enumerate() {
+        // Highest churn wins; ties break by path so output is deterministic
+        // regardless of hash-map iteration order.
+        let best = files
+            .iter()
+            .max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.cmp(a.0)));
+        if let Some((path, &w)) = best {
+            if w > 0 {
+                buckets[bi].best = w;
+                buckets[bi].color = theme::color_for(path);
             }
         }
     }
@@ -109,6 +120,18 @@ pub fn render(commits: &[Commit], title: &str, opts: &Options) -> String {
         .collect();
     let nf = top_files.len();
 
+    // legend entries (computed early: wrapping affects total height)
+    let mut legend: Vec<(String, &'static str)> = Vec::new();
+    for f in &top_files {
+        let label = theme::legend_label(f);
+        if !seen_contains(&legend, &label) {
+            legend.push((label, theme::color_for(f)));
+            if legend.len() >= 8 {
+                break;
+            }
+        }
+    }
+
     // per-file × per-bucket churn matrix
     let mut mat = vec![vec![0u64; n]; nf];
     let mut index: HashMap<&str, usize> = HashMap::new();
@@ -125,12 +148,26 @@ pub fn render(commits: &[Commit], title: &str, opts: &Options) -> String {
     }
 
     // ── geometry ─────────────────────────────────────────────────────────────
-    let w = opts.width.max(720.0);
-    let x0 = (w * 0.15).clamp(150.0, 240.0);
+    let w = opts.width.clamp(480.0, 8000.0);
+    let x0 = (w * 0.15).clamp(110.0, 240.0);
     let x1 = w - PAD_X;
     let band_top = HEADER_H + HELIX_H + AXIS_H + GAP;
     let legend_top = band_top + nf as f64 * ROW_H + 22.0;
-    let height = legend_top + LEGEND_H + FOOTER_H;
+    // simulate legend wrapping so the canvas grows instead of clipping
+    let mut legend_rows = 1usize;
+    {
+        let mut lx = x0;
+        for (label, _) in &legend {
+            let item_w = 30.0 + label.chars().count() as f64 * 7.6;
+            if lx > x0 && lx + item_w > x1 {
+                legend_rows += 1;
+                lx = x0;
+            }
+            lx += item_w;
+        }
+    }
+    let legend_h = LEGEND_H + (legend_rows - 1) as f64 * 22.0;
+    let height = legend_top + legend_h + FOOTER_H;
 
     let mut s = String::with_capacity(96 * 1024);
 
@@ -149,7 +186,7 @@ pub fn render(commits: &[Commit], title: &str, opts: &Options) -> String {
     );
     let _ = writeln!(
         s,
-        r##"<style>text{{fill:{fg};}} .brand{{font-size:12px;letter-spacing:.34em;fill:{muted};}} .title{{font-size:34px;font-weight:700;}} .stat{{font-size:13px;fill:{muted};}} .fname{{font-size:12px;}}</style>"##,
+        r##"<style>text{{fill:{fg};}} .brand{{font-size:12px;letter-spacing:.34em;fill:{muted};}} .title{{font-weight:700;}} .stat{{font-size:13px;fill:{muted};}} .fname{{font-size:12px;}}</style>"##,
         fg = theme.fg,
         muted = theme.muted
     );
@@ -208,12 +245,14 @@ pub fn render(commits: &[Commit], title: &str, opts: &Options) -> String {
         fmt_commas(file_count as u64),
         span
     );
-    let _ = writeln!(
-        s,
-        r##"<text x="{x1}" y="134" class="stat" text-anchor="end">+{} / -{}</text>"##,
-        fmt_commas(total_added),
-        fmt_commas(total_deleted)
-    );
+    if w >= 900.0 {
+        let _ = writeln!(
+            s,
+            r##"<text x="{x1}" y="134" class="stat" text-anchor="end">+{} / -{}</text>"##,
+            fmt_commas(total_added),
+            fmt_commas(total_deleted)
+        );
+    }
 
     // ── helix ────────────────────────────────────────────────────────────────
     let cy = HEADER_H + HELIX_H * 0.5;
@@ -298,7 +337,10 @@ pub fn render(commits: &[Commit], title: &str, opts: &Options) -> String {
         let mid = ry + ROW_H * 0.5;
         let path = top_files[fi];
         let color = theme::color_for(path);
-        let label = truncate(path, 26);
+        // Label budget follows the space actually left of the plot, so
+        // narrow outputs truncate instead of clipping off-canvas.
+        let label_max = (((x0 - 24.0) / 7.3).floor() as usize).clamp(6, 26);
+        let label = truncate(path, label_max);
 
         let _ = writeln!(
             s,
@@ -313,8 +355,7 @@ pub fn render(commits: &[Commit], title: &str, opts: &Options) -> String {
             esc(&label)
         );
 
-        for bi in 0..n {
-            let v = mat[fi][bi];
+        for (bi, &v) in mat[fi].iter().enumerate() {
             if v == 0 {
                 continue;
             }
@@ -325,26 +366,20 @@ pub fn render(commits: &[Commit], title: &str, opts: &Options) -> String {
                 s,
                 r##"<rect x="{bx:.2}" y="{:.2}" width="{:.2}" height="11" rx="2.5" fill="{color}" fill-opacity="{alpha:.2}"/>"##,
                 mid - 5.5,
-                (bw - 1.0).max(1.2)
+                if bw > 2.2 { bw - 1.0 } else { bw.max(0.6) }
             );
         }
     }
 
     // ── legend ───────────────────────────────────────────────────────────────
-    let mut seen: Vec<(String, &'static str)> = Vec::new();
-    for f in &top_files {
-        let label = theme::legend_label(f);
-        if !seen.iter().any(|(l, _)| *l == label) {
-            seen.push((label, theme::color_for(f)));
-            if seen.len() >= 8 {
-                break;
-            }
-        }
-    }
-
-    let ly = legend_top + 32.0;
+    let mut ly = legend_top + 32.0;
     let mut lx = x0;
-    for (label, color) in &seen {
+    for (label, color) in &legend {
+        let item_w = 30.0 + label.chars().count() as f64 * 7.6;
+        if lx > x0 && lx + item_w > x1 {
+            lx = x0;
+            ly += 22.0;
+        }
         let _ = writeln!(
             s,
             r##"<rect x="{lx:.1}" y="{:.1}" width="10" height="10" rx="2.5" fill="{color}"/>"##,
@@ -356,7 +391,7 @@ pub fn render(commits: &[Commit], title: &str, opts: &Options) -> String {
             lx + 16.0,
             esc(label)
         );
-        lx += 30.0 + label.chars().count() as f64 * 7.6;
+        lx += item_w;
     }
 
     // ── footer ───────────────────────────────────────────────────────────────
@@ -376,6 +411,10 @@ pub fn render(commits: &[Commit], title: &str, opts: &Options) -> String {
 
     let _ = writeln!(s, "</svg>");
     s
+}
+
+fn seen_contains(legend: &[(String, &'static str)], label: &str) -> bool {
+    legend.iter().any(|(l, _)| l == label)
 }
 
 fn helix_path(x0: f64, x1: f64, cy: f64, wave: f64, amps: &[f64], sign: f64) -> String {
@@ -404,6 +443,10 @@ pub fn esc(s: &str) -> String {
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&apos;"),
+            // Control characters (and the two non-characters) are illegal in
+            // XML 1.0; dropping them keeps the SVG parseable no matter what
+            // ended up in a commit subject or file path.
+            c if (c.is_control() && c != '\t') || c == '\u{fffe}' || c == '\u{ffff}' => {}
             _ => out.push(c),
         }
     }
@@ -448,7 +491,9 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 }
 
 fn fmt_date(ts: i64) -> String {
-    if ts <= 0 {
+    // 0 doubles as the "unparseable timestamp" sentinel; pre-1970 commits
+    // (negative ts) still get a real date.
+    if ts == 0 {
         return "—".to_string();
     }
     let days = ts.div_euclid(86_400);
@@ -465,6 +510,7 @@ mod tests {
         assert_eq!(fmt_date(0), "—");
         assert_eq!(fmt_date(1_700_000_000), "2023-11-14");
         assert_eq!(fmt_date(946_684_800), "2000-01-01");
+        assert_eq!(fmt_date(-86_400), "1969-12-31");
     }
 
     #[test]
@@ -478,6 +524,8 @@ mod tests {
     #[test]
     fn escaping() {
         assert_eq!(esc("a<b&c\"d"), "a&lt;b&amp;c&quot;d");
+        // XML-illegal control characters are dropped, tab survives.
+        assert_eq!(esc("a\u{2}b\u{b}c\td"), "abc\td");
     }
 
     #[test]
@@ -538,5 +586,74 @@ mod tests {
         );
         assert!(svg.contains("</svg>"));
         assert!(!svg.contains("NaN"));
+    }
+
+    #[test]
+    fn narrow_width_and_long_title_stay_on_canvas() {
+        use crate::git::{Commit, FileChange};
+        let commits = vec![Commit {
+            hash: "abc".into(),
+            time: 1_700_000_000,
+            author: "Solo".into(),
+            subject: "hello".into(),
+            files: vec![FileChange {
+                path: "a/very/deeply/nested/path/to/some/module.rs".into(),
+                added: 5,
+                deleted: 0,
+            }],
+        }];
+        let svg = render(
+            &commits,
+            "an-extremely-long-repository-name-that-would-overflow",
+            &Options {
+                width: 480.0,
+                max_files: 4,
+                max_buckets: 10,
+                theme: Theme::dark(),
+                version: "test",
+            },
+        );
+        // Requested width is honoured (not silently bumped), and the title
+        // size comes from the attribute — CSS must not override it.
+        assert!(svg.contains("width=\"480\""));
+        assert!(!svg.contains(".title{font-size"));
+        assert!(svg.contains("class=\"title\" font-size="));
+    }
+
+    #[test]
+    fn rung_colour_uses_bucket_total_not_biggest_single_edit() {
+        use crate::git::{Commit, FileChange};
+        let mk = |path: &str, added: u64| Commit {
+            hash: "abc".into(),
+            time: 1_700_000_000,
+            author: "Solo".into(),
+            subject: "x".into(),
+            files: vec![FileChange {
+                path: path.into(),
+                added,
+                deleted: 0,
+            }],
+        };
+        // a.rs: 10+10+10 = 30 across the bucket; b.md: one edit of 25.
+        let commits = vec![
+            mk("a.rs", 10),
+            mk("a.rs", 10),
+            mk("a.rs", 10),
+            mk("b.md", 25),
+        ];
+        assert_ne!(theme::color_for("a.rs"), theme::color_for("b.md"));
+        let svg = render(
+            &commits,
+            "demo",
+            &Options {
+                width: 1000.0,
+                max_files: 4,
+                max_buckets: 1,
+                theme: Theme::dark(),
+                version: "test",
+            },
+        );
+        let rung = format!("stroke=\"{}\"", theme::color_for("a.rs"));
+        assert!(svg.contains(&rung), "rung should take a.rs colour");
     }
 }

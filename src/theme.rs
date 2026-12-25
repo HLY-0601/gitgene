@@ -64,15 +64,14 @@ pub fn fnv1a(bytes: &[u8]) -> u64 {
     h
 }
 
-/// Colour a path by its extension. Every `.rs` shares a hue, every `.md` shares one, etc.
+/// Colour a path by its legend label: every `.rs` shares a hue, every `.md`
+/// shares one, and extension-less files (`Makefile`, `.gitignore`) each get
+/// their own instead of all collapsing onto one "(no ext)" colour — so the
+/// legend never shows two names in the same colour meaning different things.
 /// Deterministic across runs and machines.
 pub fn color_for(path: &str) -> &'static str {
-    let ext = std::path::Path::new(path)
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.to_ascii_lowercase())
-        .unwrap_or_else(|| "(no ext)".to_string());
-    let h = fnv1a(ext.as_bytes());
+    let label = legend_label(path);
+    let h = fnv1a(label.as_bytes());
     PALETTE[(h % PALETTE.len() as u64) as usize]
 }
 
@@ -87,5 +86,24 @@ pub fn legend_label(path: &str) -> String {
             .file_name()
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_else(|| "other".to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn same_extension_same_colour() {
+        assert_eq!(color_for("src/main.rs"), color_for("lib/util.RS"));
+        assert_eq!(legend_label("src/main.rs"), ".rs");
+    }
+
+    #[test]
+    fn extensionless_files_are_distinguished() {
+        assert_eq!(legend_label("Makefile"), "Makefile");
+        assert_eq!(legend_label(".gitignore"), ".gitignore");
+        // Colour is keyed by the label the legend shows.
+        assert_eq!(color_for("a/Makefile"), color_for("b/Makefile"));
     }
 }

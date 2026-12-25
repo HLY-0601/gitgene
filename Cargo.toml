@@ -1,6 +1,6 @@
 [package]
 name = "gitgene"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "Turn git history into a DNA helix. Zero dependencies, single binary, pure SVG output."
 license = "MIT"

@@ -75,9 +75,15 @@ fn parse_args(args: &[String]) -> Result<Config, String> {
     let mut cfg = Config::default();
     let mut i = 0;
     let mut saw_repo = false;
+    let mut only_positional = false;
 
     while i < args.len() {
         let a = &args[i];
+        if !only_positional && a == "--" {
+            only_positional = true;
+            i += 1;
+            continue;
+        }
         let (key, inline) = match a.split_once('=') {
             Some((k, v)) if k.starts_with('-') => (k, Some(v.to_string())),
             _ => (a.as_str(), None),
@@ -108,7 +114,7 @@ fn parse_args(args: &[String]) -> Result<Config, String> {
             "--title" => cfg.title = Some(value!()),
             "--theme" => cfg.theme = value!(),
             _ => {
-                if a.starts_with('-') && a != "-" {
+                if !only_positional && a.starts_with('-') && a != "-" {
                     return Err(format!("unknown option: {a}"));
                 }
                 if saw_repo {
@@ -139,6 +145,16 @@ fn parse_args(args: &[String]) -> Result<Config, String> {
     }
     if cfg.max_buckets == 0 {
         cfg.max_buckets = 1;
+    }
+    // Generous ceilings so a typo cannot ask for a multi-gigabyte matrix.
+    if cfg.max_commits > 1_000_000 {
+        return Err("--max-commits must be at most 1000000".to_string());
+    }
+    if cfg.max_files > 1_000 {
+        return Err("--max-files must be at most 1000".to_string());
+    }
+    if cfg.max_buckets > 10_000 {
+        return Err("--max-buckets must be at most 10000".to_string());
     }
 
     Ok(cfg)
@@ -214,11 +230,37 @@ fn main() -> ExitCode {
         None => {
             let stdout = io::stdout();
             let mut lock = stdout.lock();
-            if lock.write_all(svg.as_bytes()).is_err() {
-                return ExitCode::from(1);
+            if let Err(e) = lock.write_all(svg.as_bytes()) {
+                // `gitgene . | head` closing the pipe early is not a failure.
+                if e.kind() != io::ErrorKind::BrokenPipe {
+                    return ExitCode::from(1);
+                }
             }
         }
     }
 
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn double_dash_allows_dash_prefixed_path() {
+        let cfg = parse_args(&args(&["--", "-weird-repo"])).unwrap();
+        assert_eq!(cfg.repo, "-weird-repo");
+    }
+
+    #[test]
+    fn absurd_limits_are_rejected() {
+        assert!(parse_args(&args(&["--max-files", "100000"])).is_err());
+        assert!(parse_args(&args(&["--max-buckets", "100000"])).is_err());
+        assert!(parse_args(&args(&["--width", "100"])).is_err());
+        assert!(parse_args(&args(&["--width", "480"])).is_ok());
+    }
 }
