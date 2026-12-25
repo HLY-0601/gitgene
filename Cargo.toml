@@ -1,0 +1,20 @@
+[package]
+name = "gitgene"
+version = "0.1.0"
+edition = "2021"
+description = "Turn git history into a DNA helix. Zero dependencies, single binary, pure SVG output."
+license = "MIT"
+readme = "README.md"
+keywords = ["git", "visualization", "svg", "cli", "dna"]
+categories = ["command-line-utilities", "visualization"]
+
+[[bin]]
+name = "gitgene"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = "z"
+lto = true
+strip = true
+codegen-units = 1
+panic = "abort"
